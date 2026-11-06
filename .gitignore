@@ -1,0 +1,20 @@
+# Local Python environments and machine-specific variables
+.conda/
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Python, tests, and notebook caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ipynb_checkpoints/
+
+# macOS metadata
+.DS_Store
+
+# Downloaded datasets, model weights, and generated experiment artifacts
+data/
+outputs/

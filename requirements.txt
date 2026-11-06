@@ -1,0 +1,17 @@
+# Use Python 3.12. Keep torch and torchaudio on matching versions.
+torch==2.8.0
+torchaudio==2.8.0
+openunmix==1.3.0
+musdb==0.4.3
+museval==0.4.1
+fast-bss-eval==0.1.4
+numpy>=1.26,<3
+scipy>=1.11,<2
+pandas>=2.2,<3
+soundfile>=0.12,<1
+matplotlib>=3.8,<4
+jupyterlab>=4,<5
+ipykernel>=6,<7
+nbformat>=5.10,<6
+nbclient>=0.10,<1
+pytest>=8,<9
