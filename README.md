@@ -67,6 +67,11 @@ and outputs are ignored by Git.
   iteration, a 300-frame Wiener window, and 20-second blocks with one second of
   context on each side, trimmed before concatenation. This limits memory but
   changes full-track BiLSTM context. Use the same reconstruction for comparisons.
+- If a chunk returns nonfinite audio, retry that chunk with the same float32
+  neural predictions and double-precision Wiener filtering. Successful ordinary
+  chunks are unchanged. Retried chunk start times are recorded in each new CSV
+  row; older rows without that field used the original finite float32 path.
+  A persistently invalid result raises an error with its song and condition.
 - SDR: `museval` BSS Eval v4 stereo vocal source-image SDR, global 512-tap filters,
   1-second windows/hop, median of finite windows per song.
 - SI-SDR: `fast_bss_eval`, remove each channel's mean, concatenate stereo channels,
@@ -97,6 +102,19 @@ excerpt-only pilot scores. `outputs/validation_full_v1/` contains:
 Results checkpoint after each condition. Re-running skips completed rows.
 Changing settings, data, model, code, or key package versions requires a new
 output directory, preventing accidental mixing of incompatible scores.
+The known fix for nonfinite Wiener output can resume the original pipeline's
+finite scores with identical settings, inputs, weights, and versions; the
+manifest records the previous pipeline hash and the reason for this migration.
+
+If the notebook already imported the pipeline before updating its code, reload
+it before re-running the evaluation cell:
+
+```python
+import importlib
+import milestone_pipeline
+milestone_pipeline = importlib.reload(milestone_pipeline)
+run_evaluation = milestone_pipeline.run_evaluation
+```
 
 ## Verify without downloading datasets
 

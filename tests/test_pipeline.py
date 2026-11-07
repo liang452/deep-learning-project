@@ -107,7 +107,7 @@ def test_checkpoint_resume_and_incompatible_settings(tmp_path, monkeypatch):
     for index in range(2):
         sf.write(noise / f"noise{index}.wav", rng.normal(0, .01, 5000), 44100)
     calls = []
-    monkeypatch.setattr(pipeline, "estimate_vocals", lambda audio, *_: calls.append(True) or audio)
+    monkeypatch.setattr(pipeline, "estimate_vocals", lambda audio, *_, **kwargs: calls.append(True) or audio)
     monkeypatch.setattr(pipeline, "score_vocals", lambda *_: {"sdr_db": 1., "si_sdr_db": 2., "status": "ok"})
     separator = torch.nn.Linear(1, 1)
     settings = Settings(gains_db=(0,), snrs_db=(None, 10))
@@ -119,3 +119,84 @@ def test_checkpoint_resume_and_incompatible_settings(tmp_path, monkeypatch):
     assert json.loads((out / "manifest.json").read_text())["songs"] == [name]
     with pytest.raises(ValueError, match="changed"):
         pipeline.run_evaluation(hq, noise, out, Settings(gains_db=(0,), snrs_db=(None,)), separator, names=[name])
+
+
+def test_nonfinite_chunk_retries_without_changing_other_chunks(monkeypatch):
+    import torch
+    import openunmix.predict
+
+    settings = Settings(sample_rate=8000, chunk_seconds=1., context_seconds=.1)
+    audio = np.random.default_rng(10).normal(size=(17000, 2)).astype(np.float32)
+    calls = []
+
+    def separate(chunk, **kwargs):
+        calls.append(len(chunk[0]))
+        estimate = chunk * 2
+        if len(calls) == 1:
+            estimate = torch.full_like(chunk, float("nan"))
+        return {"vocals": estimate[None]}
+
+    monkeypatch.setattr(openunmix.predict, "separate", separate)
+    monkeypatch.setattr(pipeline, "_retry_float64_wiener", lambda chunk, *_: chunk.numpy().T * 2)
+    diagnostics = {}
+    with pytest.warns(RuntimeWarning, match="float64 Wiener"):
+        estimate = pipeline.estimate_vocals(audio, object(), settings, diagnostics=diagnostics)
+    np.testing.assert_array_equal(estimate, audio * 2)
+    assert diagnostics["float64_wiener_retry_starts_seconds"] == [0.]
+    assert len(calls) == 3
+
+
+def test_retry_does_not_hide_persistent_invalid_audio(monkeypatch):
+    import torch
+    import openunmix.predict
+
+    audio = np.ones((5000, 2), dtype=np.float32)
+    monkeypatch.setattr(openunmix.predict, "separate", lambda chunk, **kwargs: {
+        "vocals": torch.full_like(chunk[None], float("nan"))})
+    monkeypatch.setattr(pipeline, "_retry_float64_wiener", lambda chunk, *_: chunk.numpy().T * np.nan)
+    with pytest.warns(RuntimeWarning), pytest.raises(ValueError, match="even after"):
+        pipeline.estimate_vocals(audio, object(), Settings())
+    with pytest.raises(ValueError, match="input contains nonfinite"):
+        pipeline.estimate_vocals(audio * np.nan, object(), Settings())
+
+
+def test_discarded_context_does_not_change_legacy_finite_outputs(monkeypatch):
+    import openunmix.predict
+
+    settings = Settings(sample_rate=8000, chunk_seconds=1., context_seconds=.1)
+    audio = np.ones((16000, 2), dtype=np.float32)
+    calls = []
+
+    def separate(chunk, **kwargs):
+        estimate = chunk.clone()
+        # Only corrupt context that is trimmed away, matching the old finite path.
+        if not calls:
+            estimate[:, -1] = float("nan")
+        else:
+            estimate[:, 0] = float("nan")
+        calls.append(True)
+        return {"vocals": estimate[None]}
+
+    monkeypatch.setattr(openunmix.predict, "separate", separate)
+    monkeypatch.setattr(pipeline, "_retry_float64_wiener", lambda *_: pytest.fail("Unnecessary retry"))
+    diagnostics = {}
+    np.testing.assert_array_equal(pipeline.estimate_vocals(audio, object(), settings, diagnostics), audio)
+    assert diagnostics["float64_wiener_retry_starts_seconds"] == []
+
+
+def test_manifest_migration_only_accepts_exact_known_compatible_fix():
+    legacy = {"pipeline_sha256": pipeline._LEGACY_FINITE_PIPELINE_SHA256,
+              "settings": {"seed": 4644}, "source_sha256": {"song": "unchanged"}}
+    current = {**legacy, "pipeline_sha256": "new-code", "inference_numerics": pipeline._INFERENCE_NUMERICS}
+    migrated = pipeline._validate_resume_manifest(legacy, current)
+    assert migrated["pipeline_sha256"] == "new-code"
+    assert migrated["pipeline_history"][0]["pipeline_sha256"] == legacy["pipeline_sha256"]
+    assert pipeline._validate_resume_manifest(migrated, current) == migrated
+    for incompatible in [
+        {**legacy, "settings": {"seed": 123}},
+        {**legacy, "source_sha256": {"song": "changed"}},
+        {**legacy, "pipeline_sha256": "unrecognized-code"},
+        {**legacy, "inference_numerics": "different-protocol"},
+    ]:
+        with pytest.raises(ValueError, match="changed"):
+            pipeline._validate_resume_manifest(incompatible, current)

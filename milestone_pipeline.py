@@ -9,6 +9,7 @@ import json
 import math
 import platform
 import time
+import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -19,6 +20,12 @@ from scipy.signal import resample_poly
 from tqdm.auto import tqdm
 
 from data_setup import validation_names
+
+
+# The retry changes only chunks that previously returned invalid audio. Existing
+# finite scores from this exact pipeline can therefore be retained on resume.
+_LEGACY_FINITE_PIPELINE_SHA256 = "092d6b22a32d4ce879048fb82daa56d8ed6735377f0b83f44ac388c2a783ac5f"
+_INFERENCE_NUMERICS = "float32_with_float64_wiener_retry_v1"
 
 
 @dataclass(frozen=True)
@@ -143,7 +150,44 @@ def load_separator(settings):
     return separator
 
 
-def estimate_vocals(mixture, separator, settings):
+def _retry_float64_wiener(audio, separator, settings):
+    """Repeat a failed chunk with float32 UMXHQ and float64 stereo filtering.
+
+    Mirrors Open-Unmix 1.3.0's Separator.forward reconstruction. Model weights,
+    predicted magnitudes, Wiener iterations/window, and ISTFT remain unchanged;
+    only the Wiener calculation uses double precision, as upstream recommends.
+    No package monkey-patching or replacement of invalid samples is used.
+    """
+    import torch
+    from openunmix import utils
+    from openunmix.filtering import wiener
+
+    audio = utils.preprocess(audio.to(settings.device), settings.sample_rate, separator.sample_rate)
+    mix_stft = separator.stft(audio)
+    magnitude = separator.complexnorm(mix_stft)
+    spectra = torch.stack([model(magnitude.detach().clone())
+                           for model in separator.target_models.values()], dim=-1)
+    if not torch.isfinite(spectra).all():
+        raise ValueError("UMXHQ predicted nonfinite magnitudes before Wiener filtering")
+    spectra = spectra.permute(0, 3, 2, 1, 4)
+    mix_stft = mix_stft.permute(0, 3, 2, 1, 4)
+    sources = separator.nb_targets + int(separator.residual)
+    filtered = torch.empty(mix_stft.shape + (sources,), dtype=audio.dtype, device=audio.device)
+    frames = spectra.shape[1]
+    window = separator.wiener_win_len or frames
+    for sample in range(audio.shape[0]):
+        for start in range(0, frames, window):
+            stop = min(start + window, frames)
+            filtered[sample, start:stop] = wiener(
+                spectra[sample, start:stop].double(), mix_stft[sample, start:stop].double(),
+                separator.niter, softmask=separator.softmask, residual=separator.residual,
+            ).to(audio.dtype)
+    estimates = separator.istft(filtered.permute(0, 5, 3, 2, 1, 4).contiguous(), length=audio.shape[2])
+    vocal_index = list(separator.target_models).index("vocals")
+    return estimates[0, vocal_index].detach().cpu().numpy().T
+
+
+def estimate_vocals(mixture, separator, settings, diagnostics=None):
     """20-second output blocks with one-second context, trimmed and concatenated.
 
     This bounds peak memory on a MacBook Air. It changes full-track BiLSTM
@@ -152,6 +196,10 @@ def estimate_vocals(mixture, separator, settings):
     import torch
     from openunmix.predict import separate
 
+    if not np.isfinite(mixture).all():
+        raise ValueError("Inference input contains nonfinite audio")
+    if diagnostics is not None:
+        diagnostics["float64_wiener_retry_starts_seconds"] = []
     block = round(settings.chunk_seconds * settings.sample_rate)
     context = round(settings.context_seconds * settings.sample_rate)
     if block < 4096 or context < 0:
@@ -166,7 +214,21 @@ def estimate_vocals(mixture, separator, settings):
             estimate = result["vocals"][0].detach().cpu().numpy().T
             if len(estimate) < right - left:
                 raise ValueError("Separator returned fewer samples than supplied")
-            output[start:stop] = estimate[start - left:stop - left]
+            core = estimate[start - left:stop - left]
+            if not np.isfinite(core).all():
+                seconds = start / settings.sample_rate
+                warnings.warn(f"Nonfinite UMXHQ audio at {seconds:g}s; retrying this chunk "
+                              "with float64 Wiener filtering.", RuntimeWarning, stacklevel=2)
+                estimate = _retry_float64_wiener(audio, separator, settings)
+                if len(estimate) < right - left:
+                    raise ValueError("Separator returned fewer samples than supplied on retry")
+                core = estimate[start - left:stop - left]
+                if not np.isfinite(core).all():
+                    raise ValueError(f"Model returned nonfinite audio at {seconds:g}s "
+                                     "even after float64 Wiener filtering")
+                if diagnostics is not None:
+                    diagnostics["float64_wiener_retry_starts_seconds"].append(seconds)
+            output[start:stop] = core
     if not np.isfinite(output).all():
         raise ValueError("Model returned nonfinite audio")
     return output
@@ -220,6 +282,25 @@ def _atomic_csv(frame, path):
     temporary.replace(path)
 
 
+def _validate_resume_manifest(existing, current):
+    """Allow the known finite-output-compatible fix, retaining full provenance."""
+    if existing == current:
+        return current
+    history = existing.get("pipeline_history", [])
+    if {**current, "pipeline_history": history} == existing:
+        return existing
+    excluded = {"pipeline_sha256", "pipeline_history", "inference_numerics"}
+    same_experiment = ({k: v for k, v in existing.items() if k not in excluded}
+                       == {k: v for k, v in current.items() if k not in excluded})
+    if (same_experiment and existing.get("pipeline_sha256") == _LEGACY_FINITE_PIPELINE_SHA256
+            and "inference_numerics" not in existing):
+        return {**current, "pipeline_history": history + [{
+            "pipeline_sha256": existing["pipeline_sha256"],
+            "reason": "Preserved finite scores; added float64 Wiener retry only for nonfinite chunks",
+        }]}
+    raise ValueError("Run settings, inputs, model, or versions changed. Choose a new OUTPUT_DIR.")
+
+
 def run_evaluation(hq_root, noise_root, output_dir, settings, separator, names=None):
     """Checkpoint after each song/condition; reject incompatible resumes."""
     names = sorted(validation_names() if names is None else names)
@@ -251,12 +332,15 @@ def run_evaluation(hq_root, noise_root, output_dir, settings, separator, names=N
                 "python": platform.python_version(), "checkpoint": "umxhq/vocals-b62c91ce.pth",
                 "weights_sha256": weights.hexdigest(),
                 "pipeline_sha256": _sha256_file(__file__),
+                "inference_numerics": _INFERENCE_NUMERICS,
                 "clean_definition": "vocals + bass + drums + other; shared peak scale"}
     normalized = json.loads(json.dumps(manifest))
     manifest_path = output_dir / "manifest.json"
-    if manifest_path.exists() and json.loads(manifest_path.read_text()) != normalized:
-        raise ValueError("Run settings, inputs, model, or versions changed. Choose a new OUTPUT_DIR.")
-    manifest_path.write_text(json.dumps(normalized, indent=2) + "\n")
+    if manifest_path.exists():
+        normalized = _validate_resume_manifest(json.loads(manifest_path.read_text()), normalized)
+    manifest_temporary = manifest_path.with_suffix(".tmp")
+    manifest_temporary.write_text(json.dumps(normalized, indent=2) + "\n")
+    manifest_temporary.replace(manifest_path)
     (output_dir / "noise_split.json").write_text(json.dumps(noise_split, indent=2) + "\n")
     result_path = output_dir / "per_song.csv"
     rows = pd.read_csv(result_path).to_dict("records") if result_path.exists() else []
@@ -274,10 +358,16 @@ def run_evaluation(hq_root, noise_root, output_dir, settings, separator, names=N
                     continue
                 started = time.perf_counter()
                 mixture, reference, levels = make_mixture(vocals, accompaniment, noise, gain, snr)
-                estimate = estimate_vocals(mixture, separator, settings)
+                diagnostics = {}
+                try:
+                    estimate = estimate_vocals(mixture, separator, settings, diagnostics=diagnostics)
+                except ValueError as error:
+                    raise ValueError(f"{name}, {label}: {error}") from error
                 metrics = score_vocals(reference, estimate, settings.sample_rate)
                 rows.append({"song": name, "condition": label, "snr_label": "none" if snr is None else str(snr),
                              **levels, **noise_metadata, **metrics,
+                             "float64_wiener_retry_starts_seconds": json.dumps(
+                                 diagnostics.get("float64_wiener_retry_starts_seconds", [])),
                              "audio_seconds": len(vocals) / settings.sample_rate,
                              "elapsed_seconds": time.perf_counter() - started})
                 _atomic_csv(pd.DataFrame(rows), result_path)
