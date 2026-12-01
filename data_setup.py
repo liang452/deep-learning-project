@@ -22,11 +22,13 @@ MUSAN_URL = "https://www.openslr.org/resources/17/musan.tar.gz"
 
 
 def validation_names():
-    """Read the standard split from the installed, pinned musdb package."""
-    import musdb
+    """Read the pinned MUSDB split without importing its FFmpeg-based readers."""
+    from importlib.metadata import distribution
     import yaml
 
-    config = Path(musdb.__file__).parent / "configs" / "mus.yaml"
+    # Importing musdb eagerly imports stempeg, which requires external FFmpeg
+    # tools. This project reads HQ WAVs with soundfile and only needs this YAML.
+    config = Path(distribution("musdb").locate_file("musdb/configs/mus.yaml"))
     names = sorted(yaml.safe_load(config.read_text())["validation_tracks"])
     if len(names) != 14:
         raise ValueError(f"Expected 14 validation songs, found {len(names)}")

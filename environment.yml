@@ -4,6 +4,9 @@ channels:
   - nodefaults
 dependencies:
   - python=3.12
-  - pip
+  - pip>=25.3
+  # Install the prebuilt package before pip; its PyPI release is source-only.
+  - fast-bss-eval=0.1.4
+  - ffmpeg
   - pip:
       - -r requirements.txt

@@ -18,3 +18,5 @@ __pycache__/
 # Downloaded datasets, model weights, and generated experiment artifacts
 data/
 outputs/
+logs/
+slurm-*.out

@@ -1,10 +1,20 @@
 import hashlib
 import io
+import sys
 import urllib.error
 
 import pytest
 
 import data_setup
+
+
+def test_validation_split_does_not_import_ffmpeg_based_audio_readers(monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setitem(sys.modules, "musdb", None)
+    monkeypatch.setitem(sys.modules, "stempeg", None)
+    names = data_setup.validation_names()
+    assert len(names) == 14
+    assert names == sorted(set(names))
 
 
 class Response(io.BytesIO):
